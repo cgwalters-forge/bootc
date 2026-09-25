@@ -2188,6 +2188,7 @@ async fn edit_composefs(
         None,
         do_upgrade_opts,
         false,
+        "edit",
     )
     .await
 }
