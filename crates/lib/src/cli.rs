@@ -1756,10 +1756,8 @@ pub(crate) fn switch_images_unchanged(
     Ok(source.clone().canonicalize()? == current_delivery_source.clone().canonicalize()?)
 }
 
-pub(crate) fn handle_unchanged_switch(opts: &SwitchOpts, host: &Host) -> Result<()> {
-    if opts.apply
-        && let Some(staged) = &host.status.staged
-    {
+pub(crate) fn handle_unchanged_switch(apply: bool, host: &Host) -> Result<()> {
+    if apply && let Some(staged) = &host.status.staged {
         anyhow::ensure!(
             !staged.download_only,
             "Staged deployment is download-only; use bootc switch --from-downloaded --apply"
@@ -1864,7 +1862,7 @@ async fn switch_ostree(
             current_origin,
             current_delivery_source.as_ref(),
         )? {
-            return handle_unchanged_switch(&opts, &host);
+            return handle_unchanged_switch(opts.apply, &host);
         }
     }
 

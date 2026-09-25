@@ -15,6 +15,7 @@ use crate::{
         target_imgref_for_switch,
     },
     progress_jsonl::ProgressWriter,
+    spec::{Host, ImageReference},
     store::{BootedComposefs, Storage},
 };
 
@@ -25,7 +26,7 @@ pub(crate) async fn switch_composefs(
     booted_cfs: &BootedComposefs,
 ) -> Result<()> {
     // TODO: Handle in-place
-    let mut host = get_composefs_status(storage, booted_cfs)
+    let host = get_composefs_status(storage, booted_cfs)
         .await
         .context("Getting composefs deployment status")?;
 
@@ -33,7 +34,7 @@ pub(crate) async fn switch_composefs(
 
     let prog: ProgressWriter = opts.progress.clone().try_into()?;
 
-    let mut do_upgrade_opts = DoUpgradeOpts {
+    let do_upgrade_opts = DoUpgradeOpts {
         soft_reboot: opts.soft_reboot,
         apply: opts.apply,
         download_only: opts.download_opts.download_only,
@@ -57,10 +58,38 @@ pub(crate) async fn switch_composefs(
 
     let source = imgref_for_switch(&opts)?;
     let target = target_imgref_for_switch(&opts)?;
-    let origin = target.as_ref().unwrap_or(&source);
     if let Some(delta) = delta.as_ref() {
         delta.validate_image_reference(&source)?;
     }
+
+    switch_composefs_to(
+        storage,
+        booted_cfs,
+        &host,
+        source,
+        target,
+        do_upgrade_opts,
+        opts.unified_storage_exp,
+    )
+    .await
+}
+
+/// Switch the booted composefs system to the image `source`, staging a new
+/// deployment. `target`, if set, is the image reference to record for future
+/// updates in place of `source`.
+///
+/// `unified_storage_exp` forces the use of unified storage; otherwise it is
+/// used when either the current deployment or the source image is already there.
+pub(crate) async fn switch_composefs_to(
+    storage: &Storage,
+    booted_cfs: &BootedComposefs,
+    host: &Host,
+    source: ImageReference,
+    target: Option<ImageReference>,
+    mut do_upgrade_opts: DoUpgradeOpts<'_>,
+    unified_storage_exp: bool,
+) -> Result<()> {
+    let origin = target.as_ref().unwrap_or(&source);
 
     // There may be an existing failed update with the same update origin, and
     // in that case we don't want the "nothing changed" check below to trigger.
@@ -71,11 +100,15 @@ pub(crate) async fn switch_composefs(
         .as_ref()
         .and_then(|entry| entry.image.as_ref())
         .is_some_and(|image| &image.image == origin);
-    let discarded_failed_update = discard_failed_aboot_update(storage, &host)?;
-    if discarded_failed_update {
+    let discarded_failed_update = discard_failed_aboot_update(storage, host)?;
+    let refreshed_host;
+    let host = if discarded_failed_update {
         // Refresh host to skip discarded update
-        host = get_composefs_status(storage, booted_cfs).await?;
-    }
+        refreshed_host = get_composefs_status(storage, booted_cfs).await?;
+        &refreshed_host
+    } else {
+        host
+    };
     let retry_failed_target = discarded_failed_update && failed_target_matches;
 
     let current = host
@@ -118,7 +151,7 @@ pub(crate) async fn switch_composefs(
             current_delivery_source.as_ref(),
         )?
     {
-        return handle_unchanged_switch(&opts, &host);
+        return handle_unchanged_switch(do_upgrade_opts.apply, host);
     }
 
     const COMPOSEFS_SWITCH_JOURNAL_ID: &str = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1";
@@ -128,9 +161,8 @@ pub(crate) async fn switch_composefs(
         bootc.operation = "switch",
         bootc.target_image = origin.to_string(),
         bootc.source_image = source.to_string(),
-        bootc.apply_mode = opts.apply,
-        bootc.download_only = opts.download_opts.download_only,
-        bootc.from_downloaded = opts.download_opts.from_downloaded,
+        bootc.apply_mode = do_upgrade_opts.apply,
+        bootc.download_only = do_upgrade_opts.download_only,
         "Starting composefs switch operation",
     );
 
@@ -138,7 +170,7 @@ pub(crate) async fn switch_composefs(
 
     // Preserve unified storage across switches, including when the current
     // deployment's origin differs from its name in containers-storage.
-    do_upgrade_opts.use_unified = if opts.unified_storage_exp {
+    do_upgrade_opts.use_unified = if unified_storage_exp {
         true
     } else {
         let current_unified =
@@ -150,7 +182,7 @@ pub(crate) async fn switch_composefs(
 
     // With a delta the target is whatever the delta says it is, and we can look
     // it up locally; without one we have to ask the registry.
-    let (image, manifest) = match &delta {
+    let (image, manifest) = match do_upgrade_opts.delta {
         Some(delta) => {
             crate::delta::reject_unified_storage(delta, do_upgrade_opts.use_unified)?;
             ensure_delta_source_present(repo, delta)?;
@@ -169,7 +201,7 @@ pub(crate) async fn switch_composefs(
         let action = validate_update(
             storage,
             booted_cfs,
-            &host,
+            host,
             manifest.config().digest().as_ref(),
             &cfg_verity,
             true,
@@ -185,7 +217,7 @@ pub(crate) async fn switch_composefs(
                 return do_upgrade(
                     storage,
                     booted_cfs,
-                    &host,
+                    host,
                     &source,
                     target.as_ref(),
                     &do_upgrade_opts,
@@ -199,7 +231,7 @@ pub(crate) async fn switch_composefs(
     do_upgrade(
         storage,
         booted_cfs,
-        &host,
+        host,
         &source,
         target.as_ref(),
         &do_upgrade_opts,
