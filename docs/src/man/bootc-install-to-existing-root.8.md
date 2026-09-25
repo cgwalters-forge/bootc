@@ -16,6 +16,11 @@ host root filesystem\'s `/boot` partition will be wiped, but the
 content of the existing root will otherwise be retained, and will need
 to be cleaned up if desired when rebooted into the new root.
 
+An alongside install on an existing OSTree system cannot use the composefs
+backend, whether selected with `--composefs-backend` or required by the image.
+bootc rejects this before making any changes. In-place migration is tracked in
+[the OSTree-to-composefs issue](https://github.com/bootc-dev/bootc/issues/2079).
+
 The experimental `--preserve-var` option copies the running system's `/var` into
 the new deployment before rebooting. It requires `--experimental` and the OSTree
 backend, uses reflinks
