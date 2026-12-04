@@ -486,6 +486,19 @@ execute:
       - /tmt/tests/tests/test-63-install-shared-propagation
   extra-fixme_skip_if_composefs: true
 
+/plan-64-composefs-fips-hmac:
+  summary: Boot a composefs Type1 deployment with fips=1, checking the installed kernel HMAC
+  discover:
+    how: fmf
+    test:
+      - /tmt/tests/tests/test-64-composefs-fips-hmac
+  adjust:
+  - when: running_env == packit
+    enabled: false
+    because: This test requires composefs, which is unavailable in Packit's OSTree environment
+  extra-skip_if_ostree: true
+  extra-fixme_skip_if_uki: true
+
 /plan-66-encrypted-swap-ordering:
   summary: Verify a random-key encrypted swap boots without an ordering cycle
   discover:

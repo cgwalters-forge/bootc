@@ -286,6 +286,11 @@ check:
   duration: 30m
   test: nu booted/test-install-shared-propagation.nu
 
+/test-64-composefs-fips-hmac:
+  summary: Boot a composefs Type1 deployment with fips=1, checking the installed kernel HMAC
+  duration: 45m
+  test: nu booted/test-composefs-fips-hmac.nu
+
 /test-66-encrypted-swap-ordering:
   summary: Verify a random-key encrypted swap boots without an ordering cycle
   duration: 30m
