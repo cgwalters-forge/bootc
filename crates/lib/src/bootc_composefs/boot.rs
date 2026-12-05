@@ -64,6 +64,7 @@
 use std::cell::Cell;
 use std::fs::create_dir_all;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::num::NonZeroU32;
 use std::os::fd::AsFd;
 use std::path::Path;
 use std::sync::Arc;
@@ -103,6 +104,7 @@ use rustix::{mount::MountFlags, path::Arg};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::bootc_composefs::boot_counting::with_boot_tries;
 use crate::bootc_composefs::boot_partition::BootPartition;
 use crate::bootc_composefs::repo::BootImage;
 use crate::bootc_composefs::state::{get_booted_bls, write_composefs_state};
@@ -540,7 +542,9 @@ pub fn type1_entry_conf_file_name(
     priority: &str,
 ) -> String {
     let os_id_safe = os_id.replace('-', "_");
-    format!("{BLS_ENTRY_FILE_PREFIX}{os_id_safe}-{version}-{priority}.conf")
+    // The Boot Loader Specification reserves '+' for boot counters.
+    let version_safe = version.to_string().replace('+', "_");
+    format!("{BLS_ENTRY_FILE_PREFIX}{os_id_safe}-{version_safe}-{priority}.conf")
 }
 
 /// Generate sort key for the primary (new/upgraded) boot entry.
@@ -830,6 +834,7 @@ pub(crate) fn setup_composefs_bls_boot(
     format_version: FormatVersion,
     entry: &ComposefsBootEntry<Sha512HashValue>,
     mounted_erofs: &Dir,
+    boot_tries: Option<NonZeroU32>,
 ) -> Result<String> {
     let id_hex = id.to_hex();
 
@@ -1058,7 +1063,7 @@ pub(crate) fn setup_composefs_bls_boot(
 
     let boot_dir = Dir::open_ambient_dir(&entry_paths.config_path, ambient_authority())
         .with_context(|| format!("Opening {:?}", entry_paths.config_path))?;
-    write_type1_entries(&boot_dir, &setup_type, &os_id, &bls_config)?;
+    write_type1_entries(&boot_dir, &setup_type, &os_id, &bls_config, boot_tries)?;
 
     Ok(boot_digest)
 }
@@ -1824,6 +1829,7 @@ fn write_type1_entries(
     setup_type: &BootSetupType,
     os_id: &str,
     entry: &BLSConfig,
+    boot_tries: Option<NonZeroU32>,
 ) -> Result<()> {
     let (entries_path, booted_bls) = match setup_type {
         BootSetupType::Setup(..) => (TYPE1_ENT_PATH, None),
@@ -1847,7 +1853,10 @@ fn write_type1_entries(
 
     entries_dir
         .atomic_write(
-            type1_entry_conf_file_name(os_id, &entry.version(), FILENAME_PRIORITY_PRIMARY),
+            with_boot_tries(
+                type1_entry_conf_file_name(os_id, &entry.version(), FILENAME_PRIORITY_PRIMARY),
+                boot_tries,
+            ),
             entry.to_string().as_bytes(),
         )
         .context("Writing conf file")?;
@@ -1866,19 +1875,18 @@ fn write_type1_entries(
 
 #[context("Writing systemd UKI config")]
 fn write_systemd_uki_config(
-    esp_dir: &Dir,
+    boot_dir: &Dir,
     setup_type: &BootSetupType,
-    boot_label: String,
-    version: Option<String>,
-    os_id: Option<String>,
+    uki_info: &UKIInfo,
     id: &Sha512HashValue,
     bootloader: &Bootloader,
+    boot_tries: Option<NonZeroU32>,
 ) -> Result<()> {
-    let os_id = os_id.as_deref().unwrap_or("bootc");
+    let os_id = uki_info.os_id.as_deref().unwrap_or("bootc");
 
     let mut bls_conf = BLSConfig::default();
     bls_conf
-        .with_title(boot_label)
+        .with_title(uki_info.boot_label.clone())
         .with_cfg(BLSConfigType::EFI {
             key: EFIKey::for_bootloader(
                 format!("/{BOOTC_UKI_DIR}/{}", get_uki_name(&id.to_hex())).into(),
@@ -1886,9 +1894,9 @@ fn write_systemd_uki_config(
             ),
         })
         .with_sort_key(primary_sort_key(os_id))
-        .with_version(version.unwrap_or_else(|| id.to_hex()));
+        .with_version(uki_info.version.clone().unwrap_or_else(|| id.to_hex()));
 
-    write_type1_entries(esp_dir, setup_type, os_id, &bls_conf)
+    write_type1_entries(boot_dir, setup_type, os_id, &bls_conf, boot_tries)
 }
 
 #[context("Setting up UKI boot")]
@@ -1898,6 +1906,7 @@ pub(crate) fn setup_composefs_uki_boot(
     id: &Sha512HashValue,
     boot_ids: &ExpectedBootImageIds,
     entries: Vec<ComposefsBootEntry<Sha512HashValue>>,
+    boot_tries: Option<NonZeroU32>,
 ) -> Result<(String, Sha512HashValue)> {
     let (
         boot_partition,
@@ -2127,21 +2136,13 @@ pub(crate) fn setup_composefs_uki_boot(
         };
     }
 
-    let Some(deploy_id) = uki_info.composefs_digest else {
+    let Some(deploy_id) = uki_info.composefs_digest.as_ref() else {
         anyhow::bail!("No composefs cmdline found in UKI or UKI Addons");
     };
 
     if uki_info.boot_label.is_empty() {
         anyhow::bail!("Failed to get boot label from UKI");
     }
-
-    let UKIInfo {
-        boot_label,
-        version,
-        os_id,
-        boot_digest,
-        ..
-    } = uki_info;
 
     let is_upgrade = matches!(setup_type, BootSetupType::Upgrade(..));
 
@@ -2151,29 +2152,28 @@ pub(crate) fn setup_composefs_uki_boot(
     }
 
     for entry in entries_to_write {
-        write_pe_to_esp(repo, &entry, &deploy_id, boot_mount.dir.path(), is_upgrade)?;
+        write_pe_to_esp(repo, &entry, deploy_id, boot_mount.dir.path(), is_upgrade)?;
     }
 
     match bootloader.kind()? {
         BootloaderKind::GRUBClassic => write_grub_uki_menuentry(
             &setup_type,
-            boot_label,
-            &deploy_id,
+            uki_info.boot_label,
+            deploy_id,
             boot_partition.device().as_str(),
         )?,
 
         BootloaderKind::BLSCompatible => write_systemd_uki_config(
             &boot_mount.fd,
             &setup_type,
-            boot_label,
-            version,
-            os_id,
-            &deploy_id,
+            &uki_info,
+            deploy_id,
             &bootloader,
+            boot_tries,
         )?,
     };
 
-    Ok((boot_digest, deploy_id))
+    Ok((uki_info.boot_digest, deploy_id.clone()))
 }
 
 /// A composefs image attached to a temporary directory with the ESP and a
@@ -2885,6 +2885,8 @@ pub(crate) async fn setup_composefs_boot(
                 provisional_format,
                 entry,
                 &image_root,
+                // Initial installs have nothing to fall back to.
+                None,
             )?,
             provisional_deploy_id,
         ),
@@ -2895,6 +2897,7 @@ pub(crate) async fn setup_composefs_boot(
                 &provisional_deploy_id,
                 &boot_ids,
                 entries,
+                None,
             ),
             &repo,
             &fs,
@@ -3346,6 +3349,10 @@ mod tests {
         // Test rhel example
         let filename = type1_entry_conf_file_name("rhel", "9.3.0", FILENAME_PRIORITY_SECONDARY);
         assert_eq!(filename, "bootc_rhel-9.3.0-0.conf");
+
+        // '+' from an image version must not be interpreted as a counter.
+        let filename = type1_entry_conf_file_name("fedora", "1.2.3+42", FILENAME_PRIORITY_PRIMARY);
+        assert_eq!(filename, "bootc_fedora-1.2.3_42-1.conf");
     }
 
     #[test]
