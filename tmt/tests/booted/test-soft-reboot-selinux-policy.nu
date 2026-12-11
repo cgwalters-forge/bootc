@@ -54,6 +54,10 @@ EORUN
     # Build the derived image. Forbid network access so the test can't
     # depend on a package mirror again.
     podman build --network=none --pull=never --quiet -t localhost/bootc-derived-policy .
+    podman image inspect --format 'image={{.Id}} digest={{.Digest}} names={{.RepoTags}}' localhost/bootc localhost/bootc-derived-policy
+    # Keep the exact guest recipe/settings in the test output even on switch failure.
+    print (open --raw Dockerfile)
+    bootc --version
     
     # Verify soft reboot preparation hasn't happened yet
     assert (not ("/run/nextroot" | path exists))
