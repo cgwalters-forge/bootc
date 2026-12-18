@@ -852,18 +852,7 @@ impl State {
 
     /// Return an error if kernel arguments are provided, for prebuilt boot artifacts
     pub(crate) fn require_no_kargs_for_immutable_boot(&self) -> Result<()> {
-        if self
-            .config_opts
-            .karg
-            .as_ref()
-            .map(|v| !v.is_empty())
-            .unwrap_or_default()
-        {
-            anyhow::bail!(
-                "Cannot use externally specified kernel arguments with a prebuilt boot image"
-            );
-        }
-        Ok(())
+        require_no_kargs_for_immutable_boot(self.install_config.as_ref(), &self.config_opts)
     }
 
     fn stateroot(&self) -> &str {
@@ -1442,6 +1431,44 @@ async fn install_container(
     Ok((deployment, aleph))
 }
 
+/// Reject settings that cannot modify the command line embedded in a UKI or aboot image.
+fn require_no_kargs_for_immutable_boot(
+    install_config: Option<&config::InstallConfiguration>,
+    config_opts: &InstallConfigOpts,
+) -> Result<()> {
+    for (setting, provided) in [
+        (
+            "--karg",
+            config_opts.karg.as_ref().is_some_and(|v| !v.is_empty()),
+        ),
+        (
+            "--karg-delete",
+            config_opts
+                .karg_delete
+                .as_ref()
+                .is_some_and(|v| !v.is_empty()),
+        ),
+        (
+            "install.kargs",
+            install_config
+                .and_then(|c| c.kargs.as_ref())
+                .is_some_and(|v| !v.is_empty()),
+        ),
+        (
+            "install.karg-deletes",
+            install_config
+                .and_then(|c| c.karg_deletes.as_ref())
+                .is_some_and(|v| !v.is_empty()),
+        ),
+    ] {
+        anyhow::ensure!(
+            !provided,
+            "Cannot use {setting} with a UKI or other prebuilt boot image: its kernel command line is fixed at build time"
+        );
+    }
+    Ok(())
+}
+
 /// Merge the kernel arguments for a new install, in order:
 /// - root filesystem kargs
 /// - install config kargs
@@ -1909,6 +1936,11 @@ async fn prepare_install(
     };
 
     tracing::debug!("Composefs required: {composefs_required}");
+    // Reject kernel argument edits before anything touches the target. An image
+    // fetched via --source-imgref is only checked once it is pulled.
+    if composefs_required {
+        require_no_kargs_for_immutable_boot(install_config.as_ref(), &config_opts)?;
+    }
 
     // ostree's prepare-root.conf is read from the running root even with
     // --source-imgref, like the install configuration: tools such as
@@ -3560,6 +3592,51 @@ pub(crate) async fn install_finalize(target: &Utf8Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_immutable_boot_kargs() -> Result<()> {
+        let empty_opts: InstallConfigOpts = serde_json::from_value(serde_json::json!({}))?;
+        require_no_kargs_for_immutable_boot(None, &empty_opts)?;
+        require_no_kargs_for_immutable_boot(
+            Some(&config::InstallConfiguration::default()),
+            &empty_opts,
+        )?;
+        for setting in [
+            "--karg",
+            "--karg-delete",
+            "install.kargs",
+            "install.karg-deletes",
+        ] {
+            for populated in [false, true] {
+                let mut opts = empty_opts.clone();
+                let mut config = config::InstallConfiguration::default();
+                let values = if populated {
+                    vec!["quiet".to_owned()]
+                } else {
+                    vec![]
+                };
+                match setting {
+                    "--karg" => opts.karg = Some(values.into_iter().map(Cmdline::from).collect()),
+                    "--karg-delete" => opts.karg_delete = Some(values),
+                    "install.kargs" => config.kargs = Some(values),
+                    "install.karg-deletes" => config.karg_deletes = Some(values),
+                    _ => unreachable!(),
+                }
+                let result = require_no_kargs_for_immutable_boot(Some(&config), &opts);
+                if populated {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        format!(
+                            "Cannot use {setting} with a UKI or other prebuilt boot image: its kernel command line is fixed at build time"
+                        )
+                    );
+                } else {
+                    result?;
+                }
+            }
+        }
+        Ok(())
+    }
     use clap::Parser;
 
     #[test]
@@ -4152,6 +4229,22 @@ UUID=boot-uuid /boot ext4 defaults 0 0
                 &["kd"],
                 &["kd=3"],
                 "root=UUID=abc rw other=2 kd=3",
+            ),
+            // A value-qualified delete only removes the matching occurrence.
+            (
+                &["kd=2"],
+                &["kd=1"],
+                &[],
+                &[],
+                "root=UUID=abc rw kd=2 other=2",
+            ),
+            // A key-only delete removes every occurrence, including root kargs.
+            (
+                &["kd=2"],
+                &["kd", "rw"],
+                &[],
+                &["kd=3"],
+                "root=UUID=abc other=2 kd=3",
             ),
         ];
 

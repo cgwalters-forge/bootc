@@ -5,10 +5,12 @@ COPY tmt/tests/ukiboot/kargs.toml /usr/lib/bootc/kargs.d/90-ukiboot.toml
 # systemd's %post runs systemd-machine-id-setup, so a dnf install that changes
 # the systemd version writes a real machine ID. Restore the base image's empty
 # file so the image doesn't ship one; the lint at the end checks this.
+# An aboot command line comes from kargs.d, so drop the base image's install.kargs.
 RUN --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
     dnf -y --setopt=install_weak_deps=False install aboot-deploy aboot-update ukiboot systemd-ukify systemd-boot && \
     dnf clean all && rm -rf /var/cache /var/log /var/lib/dnf && \
     rm -rf /etc/repart.d /run/repart.d /usr/lib/repart.d /usr/local/lib/repart.d /usr/lib/bootc/bound-images.d && \
+    rm -f /usr/lib/bootc/install/50-test-kargs.toml && \
     systemctl enable ukiboot-set-success.service && \
     if [ -s /etc/machine-id ]; then truncate -s 0 /etc/machine-id; fi
 # Temporary compatibility with ukiboot < 0.2.2.

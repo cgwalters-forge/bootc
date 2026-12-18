@@ -2,6 +2,9 @@
 # tmt:
 #   summary: Test bootc install --karg-delete
 #   duration: 30m
+#   adjust:
+#     - when: boot_type == uki or boot_type == aboot
+#       enabled: false
 # extra:
 #   # A derived layer wouldn't match the composefs digest embedded in a UKI,
 #   # and a UKI doesn't take kernel arguments at install time.

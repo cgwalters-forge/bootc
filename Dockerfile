@@ -371,6 +371,8 @@ if [[ "${variant}" == composefs* ]]; then
 fi
 
 if [[ "${boot_type}" == "uki" ]]; then
+    # The UKI command line comes from kargs.d; install will reject install.kargs.
+    rm -f /usr/lib/bootc/install/50-test-kargs.toml
     cp /run/packaging/seal-uki /usr/bin/seal-uki
     cp /run/packaging/finalize-uki /usr/bin/finalize-uki
     cp /run/packaging/initialize-sealing-tools /usr/bin/initialize-sealing-tools

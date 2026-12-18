@@ -172,7 +172,12 @@ pub(crate) fn test_bootc_install_config_all() -> Result<()> {
     let config = cmd!(sh, "bootc install print-configuration --all").read()?;
     let config: TestInstallConfig =
         serde_json::from_str(&config).context("Parsing install config")?;
-    assert_eq! {config.kargs, vec!["karg1=1".to_string(), "karg2=2".to_string(), "localtestkarg=somevalue".to_string(), "otherlocalkarg=42".to_string()]};
+    let mut expected_kargs = vec!["karg1=1", "karg2=2"];
+    // UKI and aboot test images don't ship install kargs, which install would reject.
+    if !std::env::var("BOOTC_boot_type").is_ok_and(|v| v == "uki" || v == "aboot") {
+        expected_kargs.extend(["localtestkarg=somevalue", "otherlocalkarg=42"]);
+    }
+    assert_eq!(config.kargs, expected_kargs);
     assert_eq!(
         config
             .ostree
