@@ -1,0 +1,17 @@
+# CentOS Stream 10 ships the fix (upstream ostree PR 3690) from 2026.7-2.el10.
+# Layer onto a test image, not the live guest: reboots must retain the fix.
+ARG base
+FROM ${base}
+ARG min_evr=2026.7-2.el10
+RUN --mount=type=tmpfs,target=/run --mount=type=tmpfs,target=/tmp \
+    set -eux; \
+    . /usr/lib/os-release; \
+    test "$ID" = centos; \
+    test "$NAME" = "CentOS Stream"; \
+    test "$VERSION_ID" = 10; \
+    dnf -y upgrade ostree ostree-libs; \
+    for pkg in ostree ostree-libs; do \
+        evr=$(rpm -q --queryformat '%{VERSION}-%{RELEASE}' "$pkg"); \
+        test "$(rpm --eval "%{lua: print(rpm.vercmp('$evr', '$min_evr'))}")" -ge 0; \
+    done; \
+    dnf clean all
