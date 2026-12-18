@@ -6,19 +6,59 @@ use canon_json::CanonJsonSerialize;
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::future::Future;
+use std::io::Write;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::net::unix::pipe::Sender;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify, watch};
+use tokio::task::JoinHandle;
+
+struct StatusTask {
+    stop: Arc<Notify>,
+    task: JoinHandle<()>,
+}
+
+tokio::task_local! {
+    // A command owns at most one progress descriptor.
+    static STATUS_TASK: RefCell<Option<StatusTask>>;
+}
+
+/// Keep the runtime alive until a ready reader sees the final status, even
+/// when the command returned without yielding after publishing it.
+pub(crate) async fn with_status_task<T>(command: impl Future<Output = T>) -> T {
+    STATUS_TASK
+        .scope(RefCell::default(), async {
+            let result = command.await;
+            finish_status().await;
+            result
+        })
+        .await
+}
+
+/// Also used before reboot/exec, which do not return to the command runner.
+pub(crate) async fn finish_status() {
+    if let Ok(Some(mut worker)) = STATUS_TASK.try_with(RefCell::take) {
+        worker.stop.notify_one();
+        const DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
+        if tokio::time::timeout(DRAIN_TIMEOUT, &mut worker.task)
+            .await
+            .is_err()
+        {
+            worker.task.abort();
+        }
+    }
+}
 
 // Maximum number of times per second that an event will be written.
 const REFRESH_HZ: u16 = 5;
 
 /// Semantic version of the protocol.
-const API_VERSION: &str = "0.1.0";
+pub(crate) const API_VERSION: &str = "0.2.0";
 
 /// An incremental update to e.g. a container image layer download.
 /// The first time a given "subtask" name is seen, a new progress bar should be created.
@@ -68,6 +108,17 @@ pub struct SubTaskStep<'t> {
     pub id: Cow<'t, str>,
     /// Starts as false when beginning to execute and turns true when completed.
     pub completed: bool,
+}
+
+/// The severity of a `Message` event.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageLevel {
+    /// Regular status output, e.g. which image was queued for the next boot.
+    Info,
+    /// Something the user should pay attention to, which did not cause
+    /// the operation to fail.
+    Warning,
 }
 
 /// An event emitted as JSON.
@@ -135,6 +186,15 @@ pub enum Event<'t> {
         /// The currently running subtasks.
         subtasks: Vec<SubTaskStep<'t>>,
     },
+    /// A human readable status message, with the same text that is
+    /// printed to the terminal. The text is not a stable interface.
+    Message {
+        /// The severity of the message.
+        level: MessageLevel,
+        /// The message text, without a trailing newline.
+        #[serde(borrow)]
+        text: Cow<'t, str>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,18 +221,15 @@ struct ProgressWriterInner {
     fd: BufWriter<Sender>,
 }
 
+/// Writes progress events as JSON lines to the file descriptor given
+/// with `--progress-fd`, if any.
+///
+/// Async progress producers await their writes. Synchronous status producers
+/// replace the pending status without waiting for the pipe.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ProgressWriter {
     inner: Arc<Mutex<Option<ProgressWriterInner>>>,
-}
-
-impl TryFrom<OwnedFd> for ProgressWriter {
-    type Error = anyhow::Error;
-
-    fn try_from(value: OwnedFd) -> Result<Self> {
-        let value = Sender::from_owned_fd(value)?;
-        Ok(Self::from(value))
-    }
+    status: Option<watch::Sender<Option<Event<'static>>>>,
 }
 
 impl From<Sender> for ProgressWriter {
@@ -182,9 +239,42 @@ impl From<Sender> for ProgressWriter {
             last_write: None,
             fd: BufWriter::new(value),
         };
-        Self {
+        let writer = Self {
             inner: Arc::new(Some(inner).into()),
+            status: None,
+        };
+        let (tx, mut rx) = watch::channel(None);
+        // The worker must not own a sender: it drains the final status and
+        // releases the fd when the command drops its last writer.
+        let worker = writer.clone();
+        let stop = Arc::new(Notify::new());
+        let shutdown = stop.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = rx.changed() => if changed.is_err() { break },
+                    _ = shutdown.notified() => break,
+                }
+                let event = rx.borrow_and_update().clone();
+                if let Some(event) = event {
+                    worker.send(event).await;
+                }
+            }
+        });
+        let _ = STATUS_TASK.try_with(|slot| slot.replace(Some(StatusTask { stop, task })));
+        Self {
+            status: Some(tx),
+            ..writer
         }
+    }
+}
+
+impl TryFrom<OwnedFd> for ProgressWriter {
+    type Error = anyhow::Error;
+
+    fn try_from(value: OwnedFd) -> Result<Self> {
+        Ok(Sender::from_owned_fd(value)?.into())
     }
 }
 
@@ -211,7 +301,7 @@ impl ProgressWriter {
     }
 
     /// Serialize the target object to JSON as a single line
-    pub(crate) async fn send_impl<T: Serialize>(&self, v: T, required: bool) -> Result<()> {
+    async fn send_impl<T: Serialize>(&self, v: T, required: bool) -> Result<()> {
         let mut guard = self.inner.lock().await;
         // Check if we have an inner value; if not, nothing to do.
         let Some(inner) = guard.as_mut() else {
@@ -247,42 +337,165 @@ impl ProgressWriter {
 
     /// Send an event.
     pub(crate) async fn send(&self, event: Event<'_>) {
-        if let Err(e) = self.send_impl(event, true).await {
-            eprintln!("Failed to write to jsonl: {e}");
-            // Stop writing to fd but let process continue
-            // SAFETY: Propagating panics from the mutex here is intentional
-            let _ = self.inner.lock().await.take();
-        }
+        self.send_or_disable(event, true).await
     }
 
     /// Send an event that can be dropped.
     pub(crate) async fn send_lossy(&self, event: Event<'_>) {
-        if let Err(e) = self.send_impl(event, false).await {
-            eprintln!("Failed to write to jsonl: {e}");
-            // Stop writing to fd but let process continue
-            // SAFETY: Propagating panics from the mutex here is intentional
-            let _ = self.inner.lock().await.take();
+        self.send_or_disable(event, false).await
+    }
+
+    /// Print a status message for the user, and if a progress fd is
+    /// attached, also send it there as an [`Event::Message`].
+    ///
+    /// Like `println!()` and `eprintln!()`, info messages go to stdout
+    /// and warnings to stderr; unlike them, a failure to write (e.g. a
+    /// closed pipe) is ignored rather than causing a panic.
+    pub(crate) fn message(&self, level: MessageLevel, text: impl AsRef<str>) {
+        let text = text.as_ref();
+        let _ = match level {
+            MessageLevel::Info => writeln!(std::io::stdout().lock(), "{text}"),
+            MessageLevel::Warning => writeln!(std::io::stderr().lock(), "{text}"),
+        };
+        self.send_status(level, text);
+    }
+
+    pub(crate) fn send_status(&self, level: MessageLevel, text: &str) {
+        if let Some(status) = &self.status {
+            status.send_replace(Some(Event::Message {
+                level,
+                text: text.to_owned().into(),
+            }));
         }
     }
 
-    /// Flush remaining data and return the underlying file.
-    #[allow(dead_code)]
-    pub(crate) async fn into_inner(self) -> Result<Option<Sender>> {
-        // SAFETY: Propagating panics from the mutex here is intentional
-        let mut mutex = self.inner.lock().await;
-        if let Some(inner) = mutex.take() {
-            Ok(Some(inner.fd.into_inner()))
-        } else {
-            Ok(None)
+    /// Shorthand for [`Self::message`] with [`MessageLevel::Info`].
+    pub(crate) fn info(&self, text: impl AsRef<str>) {
+        self.message(MessageLevel::Info, text)
+    }
+
+    /// Shorthand for [`Self::message`] with [`MessageLevel::Warning`].
+    pub(crate) fn warning(&self, text: impl AsRef<str>) {
+        self.message(MessageLevel::Warning, text)
+    }
+
+    #[expect(
+        clippy::print_stderr,
+        reason = "the progress fd itself is failing, so report it on stderr"
+    )]
+    async fn send_or_disable(&self, event: Event<'_>, required: bool) {
+        if let Err(e) = self.send_impl(event, required).await {
+            eprintln!("Failed to write to jsonl: {e}");
+            // Stop writing to fd but let process continue
+            let _ = self.inner.lock().await.take();
         }
     }
 }
 
 #[cfg(test)]
 mod test {
-    use tokio::io::{AsyncBufReadExt, BufReader};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    use tokio::net::unix::pipe::{Receiver, pipe};
+    use tokio::time::timeout;
 
     use super::*;
+
+    #[test]
+    fn status_only_command_exits() -> Result<()> {
+        use std::io::Read;
+
+        let (mut reader, pipe) = std::io::pipe()?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(with_status_task(async {
+                let writer = ProgressWriter::try_from(OwnedFd::from(pipe))?;
+                writer.info("unchanged");
+                anyhow::Ok(())
+            }))?;
+        let mut output = String::new();
+        reader.read_to_string(&mut output)?;
+        let events = output
+            .lines()
+            .map(serde_json::from_str::<Event>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            events,
+            [
+                Event::Start {
+                    version: API_VERSION.into()
+                },
+                Event::Message {
+                    level: MessageLevel::Info,
+                    text: "unchanged".into()
+                }
+            ]
+        );
+        Ok(())
+    }
+
+    fn full_pipe() -> Result<(ProgressWriter, Receiver, usize)> {
+        let (send, recv) = pipe()?;
+        let mut filled = 0;
+        loop {
+            match rustix::io::write(&send, &[0; 4096]) {
+                Ok(n) => filled += n,
+                Err(rustix::io::Errno::AGAIN) => break,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok((send.into(), recv, filled))
+    }
+
+    #[tokio::test]
+    async fn status_does_not_wait_for_reader() -> Result<()> {
+        let _unread = timeout(
+            Duration::from_secs(5),
+            with_status_task(async {
+                let (writer, unread, _) = full_pipe()?;
+                let (done, completed) = tokio::sync::oneshot::channel();
+                std::thread::spawn(move || {
+                    for i in 0..1000 {
+                        writer.send_status(MessageLevel::Info, &i.to_string());
+                    }
+                    let _ = done.send(());
+                });
+                timeout(Duration::from_secs(5), completed).await??;
+                anyhow::Ok(unread)
+            }),
+        )
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn slow_reader_gets_latest_status() -> Result<()> {
+        let (writer, mut recv, filled) = full_pipe()?;
+        writer.send_status(MessageLevel::Info, "first");
+        tokio::task::yield_now().await;
+        for _ in 0..1000 {
+            writer.send_status(MessageLevel::Info, "stale");
+        }
+        writer.send_status(MessageLevel::Warning, "latest");
+        drop(writer);
+
+        timeout(Duration::from_secs(5), async {
+            recv.read_exact(&mut vec![0; filled]).await?;
+            let mut lines = BufReader::new(recv).lines();
+            let start = lines.next_line().await?.unwrap();
+            assert!(matches!(serde_json::from_str(&start)?, Event::Start { .. }));
+            // At most one write was in flight before we resumed draining.
+            let mut line = lines.next_line().await?.unwrap();
+            if matches!(serde_json::from_str(&line)?, Event::Message { text, .. } if text == "first") {
+                line = lines.next_line().await?.unwrap();
+            }
+            assert_eq!(serde_json::from_str::<Event>(&line)?, Event::Message { level: MessageLevel::Warning, text: "latest".into() });
+            assert!(lines.next_line().await?.is_none());
+            anyhow::Ok(())
+        }).await??;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_jsonl() -> Result<()> {
@@ -308,13 +521,21 @@ mod test {
                 steps_total: 3,
                 subtasks: Vec::new(),
             },
+            Event::Message {
+                level: MessageLevel::Warning,
+                text: "some warning".into(),
+            },
         ];
         let (send, recv) = tokio::net::unix::pipe::pipe()?;
         let testvalues_sender = testvalues.iter().cloned();
         let sender = async move {
-            let w = ProgressWriter::try_from(send)?;
+            let w = ProgressWriter::from(send);
             for value in testvalues_sender {
-                w.send(value).await;
+                match value {
+                    // Exercise the helper, which should send the same event
+                    Event::Message { level, text } => w.message(level, text),
+                    value => w.send(value).await,
+                }
             }
             anyhow::Ok(())
         };
@@ -336,6 +557,7 @@ mod test {
                 };
                 assert_eq!(&found, expected_value);
             }
+            assert!(got_first && expected.next().is_none());
             anyhow::Ok(())
         };
         tokio::try_join!(sender, receiver)?;

@@ -74,6 +74,7 @@ use std::{
     },
 };
 
+use crate::progress_jsonl::ProgressWriter;
 use crate::store::reflink::supports_reflink;
 use anyhow::{Context, Result};
 use cap_std_ext::cap_std::ambient_authority;
@@ -177,9 +178,10 @@ pub(crate) fn preserve_var(
 
     let effective_exclusions = &plan.exclusions;
     let nested_mounts = &plan.nested_mounts;
+    let prog = ProgressWriter::default();
 
     let copy_result = if supports_reflink(&src_var, &new_var)? {
-        println!("  Filesystem supports reflinks — using copy-on-write clone (Strategy C)");
+        prog.info("  Filesystem supports reflinks — using copy-on-write clone (Strategy C)");
         preserve_var_reflink_mounts_labeled(
             &src_var,
             &new_var,
@@ -188,7 +190,9 @@ pub(crate) fn preserve_var(
             labeler,
         )
     } else {
-        println!("  Filesystem does not support reflinks — falling back to full copy (Strategy D)");
+        prog.info(
+            "  Filesystem does not support reflinks — falling back to full copy (Strategy D)",
+        );
         preserve_var_copy_mounts_labeled(
             &src_var,
             &new_var,
@@ -335,7 +339,7 @@ fn preserve_var_reflink_mounts_labeled(
         OsStr::new(GNU_CP),
     )
     .context("Reflink-copying /var into new deployment (Strategy C)")?;
-    println!("  /var reflink copy complete.");
+    ProgressWriter::default().info("  /var reflink copy complete.");
     Ok(())
 }
 
@@ -427,6 +431,7 @@ fn copy_var_filtered_inner(
     target_policy_available: bool,
     cp_program: &OsStr,
 ) -> Result<()> {
+    let prog = ProgressWriter::default();
     let entries = src_dir
         .read_dir(".")
         .with_context(|| format!("Reading /var/{}", relative_dir.display()))?;
@@ -441,15 +446,15 @@ fn copy_var_filtered_inner(
             .iter()
             .any(|excluded| Path::new(excluded) == relative)
         {
-            println!("    Skipping {} (excluded)", relative.display());
+            prog.info(format!("    Skipping {} (excluded)", relative.display()));
             continue;
         }
 
         if mountpoints.contains(&relative) {
-            println!(
+            prog.info(format!(
                 "    Creating empty mountpoint placeholder for {}",
                 relative.display()
-            );
+            ));
             create_staged_placeholder(
                 src_dir,
                 dst_dir,
@@ -492,10 +497,9 @@ fn copy_var_filtered_inner(
             } else if destination_entry_exists(dst_dir, &name)? {
                 // A destination of a different type is an existing entry, not
                 // permission to replace it with the source directory.
-                println!(
-                    "    Skipping destination collision at /var path {:?}",
-                    relative
-                );
+                prog.info(format!(
+                    "    Skipping destination collision at /var path {relative:?}"
+                ));
                 continue;
             } else if has_nested_mount || has_nested_exclusion {
                 copy_filtered_directory_staged(
@@ -517,10 +521,9 @@ fn copy_var_filtered_inner(
         }
         if destination_entry_exists(dst_dir, &name)? {
             // Match cp --no-clobber without ever opening the existing object.
-            println!(
-                "    Skipping destination collision at /var path {:?}",
-                relative
-            );
+            prog.info(format!(
+                "    Skipping destination collision at /var path {relative:?}"
+            ));
             continue;
         }
         included_entries.push(name);
@@ -632,10 +635,9 @@ fn publish_staged_entry(
         // staged directories into a same-type destination without replacing
         // existing children; other collisions remain untouched.
         Err(error) if error == rustix::io::Errno::EXIST => {
-            println!(
-                "    Destination collision at /var path {:?}; keeping existing entries",
-                relative
-            );
+            ProgressWriter::default().info(format!(
+                "    Destination collision at /var path {relative:?}; keeping existing entries"
+            ));
             if staging.symlink_metadata(name)?.is_dir() {
                 if let Some(destination_dir) = open_existing_child_dir(destination, name)? {
                     let staging_dir = open_child_dir_nofollow(staging, name)
@@ -1214,10 +1216,10 @@ fn validate_existing_placeholder(
         destination_metadata.len() > 0
     };
     if has_content {
-        println!(
+        ProgressWriter::default().info(format!(
             "    Keeping the image's content at mountpoint /var/{}; the mount hides it at boot",
             relative.display()
-        );
+        ));
     }
     Ok(())
 }
@@ -1552,7 +1554,7 @@ fn preserve_var_copy_mounts_labeled(
         OsStr::new(GNU_CP),
     )
     .context("Copying /var into new deployment (Strategy D)")?;
-    println!("  /var copy complete.");
+    ProgressWriter::default().info("  /var copy complete.");
     Ok(())
 }
 

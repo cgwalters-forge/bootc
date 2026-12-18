@@ -16,6 +16,7 @@ use rustix::fs::Mode;
 use rustix::fs::OFlags;
 
 use crate::podstorage::CStorage;
+use crate::progress_jsonl::ProgressWriter;
 use crate::utils::deployment_fd;
 
 use super::config;
@@ -43,7 +44,11 @@ pub(crate) const RUN_BOOTC_INSTALL_RECONCILED: &str = "run/bootc-install-reconci
 
 /// Assuming that the current root is an ostree deployment, pull kargs
 /// from it and inject them.
-fn reconcile_kargs(sysroot: &ostree::Sysroot, deployment: &ostree::Deployment) -> Result<()> {
+fn reconcile_kargs(
+    sysroot: &ostree::Sysroot,
+    deployment: &ostree::Deployment,
+    prog: &ProgressWriter,
+) -> Result<()> {
     let deployment_root = &crate::utils::deployment_fd(sysroot, deployment)?;
     let cancellable = gio::Cancellable::NONE;
 
@@ -59,7 +64,7 @@ fn reconcile_kargs(sysroot: &ostree::Sysroot, deployment: &ostree::Deployment) -
     let current_kargs = ostree::KernelArgs::from_string(&current_kargs);
 
     // Keep this in sync with install_container
-    let install_config = config::load_config()?;
+    let install_config = config::load_config(prog)?;
     let install_config_kargs = install_config
         .as_ref()
         .and_then(|c| c.kargs.as_ref())
@@ -198,6 +203,7 @@ fn open_proc1_root(rootfs: &Dir) -> Result<Dir> {
 
 /// Core entrypoint invoked when we are likely being invoked from inside Anaconda as a `%post`.
 pub(crate) async fn run_from_anaconda(rootfs: &Dir) -> Result<()> {
+    let prog = &ProgressWriter::default();
     // unshare our mount namespace, so any *further* mounts aren't leaked.
     // Note that because this does a re-exec, anything *before* this point
     // should be idempotent.
@@ -222,7 +228,7 @@ pub(crate) async fn run_from_anaconda(rootfs: &Dir) -> Result<()> {
         .try_exists(RUN_BOOTC_INSTALL_RECONCILED)
         .context("Querying reconciliation")?
     {
-        println!("Reconciliation already completed.");
+        prog.info("Reconciliation already completed.");
         return Ok(());
     }
 
@@ -236,7 +242,7 @@ pub(crate) async fn run_from_anaconda(rootfs: &Dir) -> Result<()> {
     sysroot
         .load(gio::Cancellable::NONE)
         .context("Loading sysroot")?;
-    impl_completion(rootfs, &sysroot, None).await?;
+    impl_completion(rootfs, &sysroot, None, prog).await?;
 
     proc1_root
         .write(RUN_BOOTC_INSTALL_RECONCILED, b"")
@@ -254,7 +260,13 @@ pub async fn run_from_ostree(rootfs: &Dir, sysroot: &Utf8Path, stateroot: &str) 
     let sysroot = ostree::Sysroot::new(Some(&gio::File::for_path(sysroot)));
     sysroot.load(gio::Cancellable::NONE)?;
 
-    impl_completion(rootfs, &sysroot, Some(stateroot)).await?;
+    impl_completion(
+        rootfs,
+        &sysroot,
+        Some(stateroot),
+        &ProgressWriter::default(),
+    )
+    .await?;
 
     // In this case we write the completion directly to /run as we're running from
     // the host context.
@@ -276,6 +288,7 @@ pub(crate) async fn impl_completion(
     rootfs: &Dir,
     sysroot: &ostree::Sysroot,
     stateroot: Option<&str>,
+    prog: &ProgressWriter,
 ) -> Result<()> {
     // Log the completion operation to systemd journal
     tracing::info!(
@@ -295,7 +308,7 @@ pub(crate) async fn impl_completion(
     let rundir = &rootfs.open_dir(rundir)?;
 
     // ostree-ext doesn't do kargs, so handle that now
-    reconcile_kargs(&sysroot, deployment)?;
+    reconcile_kargs(&sysroot, deployment, prog)?;
 
     // ostree-ext doesn't do logically bound images
     let bound_images = crate::boundimage::query_bound_images_for_deployment(sysroot, deployment)?;
@@ -316,7 +329,7 @@ pub(crate) async fn impl_completion(
         // When we're run through ostree, we only lazily initialize the podman storage to avoid
         // having a hard dependency on it.
         let imgstorage = CStorage::create(&sysroot_dir, &rundir, sepolicy.as_ref())?;
-        crate::boundimage::pull_images_impl(&imgstorage, bound_images)
+        crate::boundimage::pull_images_impl(&imgstorage, bound_images, prog)
             .await
             .context("pulling bound images")?;
         // Ensure the image storage is SELinux-labeled after all pulls are complete.

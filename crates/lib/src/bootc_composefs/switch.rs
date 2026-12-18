@@ -114,7 +114,7 @@ pub(crate) async fn switch_composefs(
             current_delivery_source.as_ref(),
         )?
     {
-        return handle_unchanged_switch(&opts, &host);
+        return handle_unchanged_switch(&opts, &host, &do_upgrade_opts.prog).await;
     }
 
     // The image fields match the ostree switch entry, so that a query on
@@ -185,7 +185,9 @@ pub(crate) async fn switch_composefs(
 
         match action {
             UpdateAction::Skip => {
-                println!("No changes in image: {source:#}");
+                do_upgrade_opts
+                    .prog
+                    .info(format!("No changes in image: {source:#}"));
                 return Ok(());
             }
 

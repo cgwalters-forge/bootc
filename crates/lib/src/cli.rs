@@ -4,7 +4,7 @@
 
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::process::Command;
 
@@ -71,7 +71,8 @@ use crate::{bootc_composefs, lints};
 /// Shared progress options
 #[derive(Clone, Debug, Parser, PartialEq, Eq)]
 pub(crate) struct ProgressOptions {
-    /// File descriptor number which must refer to an open pipe.
+    /// File descriptor number to write progress to, typically the write end
+    /// of a pipe.
     ///
     /// Progress is written as JSON lines to this file descriptor.
     #[clap(long, hide = true)]
@@ -1392,9 +1393,10 @@ fn handle_staged_soft_reboot(
     booted_ostree: &BootedOstree<'_>,
     soft_reboot_mode: Option<SoftRebootMode>,
     host: &crate::spec::Host,
+    prog: &ProgressWriter,
 ) -> Result<()> {
     handle_staged_soft_reboot_with(false, soft_reboot_mode, host, || {
-        soft_reboot_staged(booted_ostree.sysroot)
+        soft_reboot_staged(booted_ostree.sysroot, prog)
     })
 }
 
@@ -1421,8 +1423,8 @@ where
 
 /// Perform a soft reboot for a staged deployment
 #[context("Soft reboot staged deployment")]
-fn soft_reboot_staged(sysroot: &SysrootLock) -> Result<()> {
-    println!("Staged deployment is soft-reboot capable, preparing for soft-reboot...");
+fn soft_reboot_staged(sysroot: &SysrootLock, prog: &ProgressWriter) -> Result<()> {
+    prog.info("Staged deployment is soft-reboot capable, preparing for soft-reboot...");
 
     let deployments_list = sysroot.deployments();
     let staged_deployment = deployments_list
@@ -1436,8 +1438,8 @@ fn soft_reboot_staged(sysroot: &SysrootLock) -> Result<()> {
 
 /// Perform a soft reboot for a rollback deployment
 #[context("Soft reboot rollback deployment")]
-fn soft_reboot_rollback(booted_ostree: &BootedOstree<'_>) -> Result<()> {
-    println!("Rollback deployment is soft-reboot capable, preparing for soft-reboot...");
+fn soft_reboot_rollback(booted_ostree: &BootedOstree<'_>, prog: &ProgressWriter) -> Result<()> {
+    prog.info("Rollback deployment is soft-reboot capable, preparing for soft-reboot...");
 
     let deployments_list = booted_ostree.sysroot.deployments();
     let target_deployment = deployments_list
@@ -1485,6 +1487,7 @@ async fn apply_from_downloaded_ostree(
     booted_ostree: &BootedOstree<'_>,
     host: &crate::spec::Host,
     opts: &ApplyFromDownloadedOpts,
+    prog: &ProgressWriter,
 ) -> Result<()> {
     let ostree = storage.get_ostree()?;
     let staged_deployment = ostree
@@ -1492,16 +1495,16 @@ async fn apply_from_downloaded_ostree(
         .ok_or_else(|| anyhow::anyhow!("No staged deployment found"))?;
 
     if staged_deployment.is_finalization_locked() {
-        crate::boundimage::pull_bound_images(storage, &staged_deployment).await?;
+        crate::boundimage::pull_bound_images(storage, &staged_deployment, prog).await?;
         ostree.change_finalization(&staged_deployment)?;
-        println!("Staged deployment will now be applied on reboot");
+        prog.info("Staged deployment will now be applied on reboot");
     } else {
-        println!("Staged deployment is already set to apply on reboot");
+        prog.info("Staged deployment is already set to apply on reboot");
     }
 
-    handle_staged_soft_reboot(booted_ostree, opts.soft_reboot, &host)?;
+    handle_staged_soft_reboot(booted_ostree, opts.soft_reboot, &host, prog)?;
     if opts.apply {
-        crate::reboot::reboot()?;
+        crate::reboot::reboot().await?;
     }
     return Ok(());
 }
@@ -1573,6 +1576,7 @@ async fn upgrade(
                 soft_reboot: opts.soft_reboot,
                 apply: opts.apply,
             },
+            &prog,
         )
         .await;
     }
@@ -1601,15 +1605,15 @@ async fn upgrade(
                 .await?;
         match imp.prepare().await? {
             PrepareResult::AlreadyPresent(_) => {
-                println!("No changes in: {ostree_imgref:#}");
+                prog.info(format!("No changes in: {ostree_imgref:#}"));
             }
             PrepareResult::Ready(r) => {
                 crate::deploy::check_bootc_label(&r.config);
-                println!("Update available for: {ostree_imgref:#}");
+                prog.info(format!("Update available for: {ostree_imgref:#}"));
                 if let Some(version) = r.version() {
-                    println!("  Version: {version}");
+                    prog.info(format!("  Version: {version}"));
                 }
-                println!("  Digest: {}", r.manifest_digest);
+                prog.info(format!("  Digest: {}", r.manifest_digest));
                 changed = true;
                 if let Some(previous_image) = booted_image.as_ref() {
                     let diff =
@@ -1673,7 +1677,7 @@ async fn upgrade(
                     // --download-only: set download-only mode
                     if !staged.is_finalization_locked() {
                         storage.get_ostree()?.change_finalization(&staged)?;
-                        println!("Image downloaded, but will not be applied on reboot");
+                        prog.info("Image downloaded, but will not be applied on reboot");
                         download_only_changed = true;
                     }
                 } else if !opts.check {
@@ -1681,7 +1685,7 @@ async fn upgrade(
                     // (skip if --check, which is read-only)
                     if staged.is_finalization_locked() {
                         storage.get_ostree()?.change_finalization(&staged)?;
-                        println!("Staged deployment will now be applied on reboot");
+                        prog.info("Staged deployment will now be applied on reboot");
                         download_only_changed = true;
                     }
                 }
@@ -1690,20 +1694,20 @@ async fn upgrade(
             }
 
             if !download_only_changed {
-                println!("Staged update present, not changed");
+                prog.info("Staged update present, not changed");
             }
 
             handle_staged_soft_reboot_with(
                 opts.download_opts.download_only,
                 opts.soft_reboot,
                 &host,
-                || soft_reboot_staged(booted_ostree.sysroot),
+                || soft_reboot_staged(booted_ostree.sysroot, &prog),
             )?;
             if opts.apply {
-                crate::reboot::reboot()?;
+                crate::reboot::reboot().await?;
             }
         } else if booted_unchanged {
-            println!("No update available.")
+            prog.info("No update available.")
         } else {
             let stateroot = booted_ostree.stateroot();
             let from = MergeState::from_stateroot(storage, &stateroot)?;
@@ -1738,12 +1742,12 @@ async fn upgrade(
                 opts.download_opts.download_only,
                 opts.soft_reboot,
                 &updated_host,
-                || soft_reboot_staged(booted_ostree.sysroot),
+                || soft_reboot_staged(booted_ostree.sysroot, &prog),
             )?;
         }
 
         if opts.apply {
-            crate::reboot::reboot()?;
+            crate::reboot::reboot().await?;
         }
     } else {
         tracing::debug!("No changes");
@@ -1788,7 +1792,11 @@ pub(crate) fn switch_images_unchanged(
     Ok(source.clone().canonicalize()? == current_delivery_source.clone().canonicalize()?)
 }
 
-pub(crate) fn handle_unchanged_switch(opts: &SwitchOpts, host: &Host) -> Result<()> {
+pub(crate) async fn handle_unchanged_switch(
+    opts: &SwitchOpts,
+    host: &Host,
+    prog: &ProgressWriter,
+) -> Result<()> {
     if opts.apply
         && let Some(staged) = &host.status.staged
     {
@@ -1796,9 +1804,9 @@ pub(crate) fn handle_unchanged_switch(opts: &SwitchOpts, host: &Host) -> Result<
             !staged.download_only,
             "Staged deployment is download-only; use bootc switch --from-downloaded --apply"
         );
-        crate::reboot::reboot()?;
+        crate::reboot::reboot().await?;
     }
-    println!("Image specification is unchanged.");
+    prog.info("Image specification is unchanged.");
     Ok(())
 }
 
@@ -1809,17 +1817,18 @@ pub(crate) fn handle_unchanged_switch(opts: &SwitchOpts, host: &Host) -> Result<
 /// explicit `--download-only` skips soft-reboot handling, while a locked stage
 /// rejects `required` (see `--from-downloaded`) and `--apply`. The injected
 /// callbacks keep the logic testable without a sysroot.
-fn handle_unchanged_ostree_switch<F, R>(
+async fn handle_unchanged_ostree_switch<F, R>(
     apply: bool,
     download_only: bool,
     soft_reboot_mode: Option<SoftRebootMode>,
     host: &Host,
+    prog: &ProgressWriter,
     prepare_soft_reboot: F,
     reboot: R,
 ) -> Result<()>
 where
     F: FnOnce() -> Result<()>,
-    R: FnOnce() -> Result<()>,
+    R: AsyncFnOnce() -> Result<()>,
 {
     if let Some(staged) = &host.status.staged {
         if apply {
@@ -1848,12 +1857,12 @@ where
         }
 
         if apply {
-            reboot()?;
+            reboot().await?;
             return Ok(());
         }
     }
 
-    println!("Image specification is unchanged.");
+    prog.info("Image specification is unchanged.");
     Ok(())
 }
 
@@ -1887,6 +1896,7 @@ async fn switch_ostree(
         .map(std::sync::Arc::new);
 
     let (deployments, host) = crate::status::get_status(booted_ostree)?;
+    let prog: ProgressWriter = opts.progress.clone().try_into()?;
 
     if opts.download_opts.from_downloaded {
         return apply_from_downloaded_ostree(
@@ -1897,6 +1907,7 @@ async fn switch_ostree(
                 soft_reboot: opts.soft_reboot,
                 apply: opts.apply,
             },
+            &prog,
         )
         .await;
     }
@@ -1907,7 +1918,6 @@ async fn switch_ostree(
     let import_target = target_imgref
         .clone()
         .map(ostree_container::OstreeImageReference::from);
-    let prog: ProgressWriter = opts.progress.clone().try_into()?;
     let cancellable = gio::Cancellable::NONE;
 
     let repo = &booted_ostree.repo();
@@ -1956,9 +1966,11 @@ async fn switch_ostree(
                 opts.download_opts.download_only,
                 opts.soft_reboot,
                 &host,
-                || soft_reboot_staged(booted_ostree.sysroot),
+                &prog,
+                || soft_reboot_staged(booted_ostree.sysroot, &prog),
                 crate::reboot::reboot,
-            );
+            )
+            .await;
         }
     }
 
@@ -2074,13 +2086,13 @@ async fn switch_ostree(
         // At this point we have staged the deployment and the host definition has changed.
         // We need the updated host status before we check if we can prepare the soft-reboot.
         let updated_host = crate::status::get_status(booted_ostree)?.1;
-        handle_staged_soft_reboot(booted_ostree, opts.soft_reboot, &updated_host)?;
+        handle_staged_soft_reboot(booted_ostree, opts.soft_reboot, &updated_host, &prog)?;
     }
 
     // `--apply` cannot be passed along with `--download-only` (handled by clap)
     // but for sanity nonetheless
     if opts.apply {
-        crate::reboot::reboot()?;
+        crate::reboot::reboot().await?;
     }
 
     Ok(())
@@ -2103,7 +2115,10 @@ async fn switch(opts: SwitchOpts) -> Result<()> {
             })
             .await??
         };
-        println!("Updated {deployid} to pull from {target}");
+        // Only this branch creates a writer from the fd; the others below
+        // take ownership of it themselves.
+        let prog: ProgressWriter = opts.progress.clone().try_into()?;
+        prog.info(format!("Updated {deployid} to pull from {target}"));
         return Ok(());
     }
 
@@ -2128,8 +2143,9 @@ async fn rollback_ostree(
     opts: &RollbackOpts,
     storage: &Storage,
     booted_ostree: &BootedOstree<'_>,
+    prog: &ProgressWriter,
 ) -> Result<()> {
-    crate::deploy::rollback(storage).await?;
+    crate::deploy::rollback(storage, prog).await?;
 
     if opts.soft_reboot.is_some() {
         // Get status of rollback deployment to check soft-reboot capability
@@ -2139,7 +2155,7 @@ async fn rollback_ostree(
             opts.soft_reboot,
             host.status.rollback.as_ref(),
             "rollback",
-            || soft_reboot_rollback(booted_ostree),
+            || soft_reboot_rollback(booted_ostree, prog),
         )?;
     }
 
@@ -2150,11 +2166,14 @@ async fn rollback_ostree(
 #[context("Rollback")]
 async fn rollback(opts: &RollbackOpts) -> Result<()> {
     let storage = &get_storage().await?;
+    let prog = &ProgressWriter::default();
     match storage.kind()? {
         BootedStorageKind::Ostree(booted_ostree) => {
-            rollback_ostree(opts, storage, &booted_ostree).await
+            rollback_ostree(opts, storage, &booted_ostree, prog).await
         }
-        BootedStorageKind::Composefs(booted_cfs) => composefs_rollback(storage, &booted_cfs).await,
+        BootedStorageKind::Composefs(booted_cfs) => {
+            composefs_rollback(storage, &booted_cfs, prog).await
+        }
     }
 }
 
@@ -2179,19 +2198,18 @@ async fn edit_ostree(
         serde_yaml::from_reader(&mut tmpf.as_file())?
     };
 
+    let prog = ProgressWriter::default();
     if new_host.spec == host.spec {
-        println!("Edit cancelled, no changes made.");
+        prog.info("Edit cancelled, no changes made.");
         return Ok(());
     }
     host.spec.verify_transition(&new_host.spec)?;
     let new_spec = RequiredHostSpec::from_spec(&new_host.spec)?;
 
-    let prog = ProgressWriter::default();
-
     // We only support two state transitions right now; switching the image,
     // or flipping the bootloader ordering.
     if host.spec.boot_order != new_host.spec.boot_order {
-        return crate::deploy::rollback(storage).await;
+        return crate::deploy::rollback(storage, &prog).await;
     }
 
     let fetched = crate::deploy::pull(
@@ -2243,7 +2261,7 @@ async fn edit(opts: EditOpts) -> Result<()> {
 /// This isn't async because it must stay on one thread: libostree moves only
 /// the calling thread to a new mount namespace before it remounts `/sysroot`.
 #[context("Adding an overlay on /usr")]
-fn usroverlay(access_mode: FilesystemOverlayAccessMode) -> Result<()> {
+fn usroverlay(access_mode: FilesystemOverlayAccessMode, prog: &ProgressWriter) -> Result<()> {
     let unlocked_state = match access_mode {
         // In this context, "transient" means "read-only overlay"
         FilesystemOverlayAccessMode::ReadOnly => ostree::DeploymentUnlockedState::Transient,
@@ -2256,7 +2274,7 @@ fn usroverlay(access_mode: FilesystemOverlayAccessMode) -> Result<()> {
     let sysroot = ostree::Sysroot::new_default();
     sysroot.initialize_with_mount_namespace(cancellable)?;
     if !sysroot.try_lock()? {
-        println!("Waiting for sysroot lock...");
+        prog.info("Waiting for sysroot lock...");
         sysroot.lock()?;
     }
     sysroot.load(cancellable)?;
@@ -2265,13 +2283,13 @@ fn usroverlay(access_mode: FilesystemOverlayAccessMode) -> Result<()> {
     // whether /usr is a mount point: without composefs, ostree always
     // bind-mounts /usr read-only.
     if booted.unlocked() != ostree::DeploymentUnlockedState::None {
-        println!("An overlayfs is already mounted on /usr");
+        prog.info("An overlayfs is already mounted on /usr");
         return Ok(());
     }
     sysroot.deployment_unlock(&booted, unlocked_state, cancellable)?;
 
-    println!("A {access_mode} overlayfs is now mounted on /usr");
-    println!("All changes there will be discarded on reboot.");
+    prog.info(format!("A {access_mode} overlayfs is now mounted on /usr"));
+    prog.info("All changes there will be discarded on reboot.");
 
     Ok(())
 }
@@ -2318,6 +2336,7 @@ fn join_host_ipc_namespace() -> Result<()> {
 /// Perform process global initialization. This should be called as early as possible
 /// in the standard `main` function.
 #[allow(unsafe_code)]
+#[expect(clippy::print_stderr, reason = "runs before tracing is initialized")]
 pub fn global_init() -> Result<()> {
     join_host_ipc_namespace()?;
     // In some cases we re-exec with a temporary binary,
@@ -2372,7 +2391,7 @@ where
     I: IntoIterator,
     I::Item: Into<OsString> + Clone,
 {
-    run_from_opt(Opt::parse_including_static(args)).await
+    crate::progress_jsonl::with_status_task(run_from_opt(Opt::parse_including_static(args))).await
 }
 
 /// Find the base binary name from argv0 (without a full path). The empty string
@@ -2517,7 +2536,7 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
         Opt::Rollback(opts) => {
             rollback(&opts).await?;
             if opts.apply {
-                crate::reboot::reboot()?;
+                crate::reboot::reboot().await?;
             }
             Ok(())
         }
@@ -2531,9 +2550,10 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
             } else {
                 FilesystemOverlayAccessMode::ReadWrite
             };
+            let prog = ProgressWriter::default();
             match env {
-                Environment::OstreeBooted => usroverlay(access_mode),
-                Environment::ComposefsBooted(_) => composefs_usr_overlay(access_mode),
+                Environment::OstreeBooted => usroverlay(access_mode, &prog),
+                Environment::ComposefsBooted(_) => composefs_usr_overlay(access_mode, &prog),
                 _ => anyhow::bail!("usroverlay only applies on booted hosts"),
             }
         }
@@ -2597,7 +2617,7 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
                     write_dumpfile_to.as_deref(),
                 )
                 .await?;
-                println!("{digest}");
+                writeln!(std::io::stdout(), "{digest}")?;
                 Ok(())
             }
             ContainerOpts::ComputeComposefsDigestFromStorage {
@@ -2650,7 +2670,7 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
                 .context("Populating fs")?;
                 fs.transform_for_boot(&repo).context("Preparing for boot")?;
                 let id = fs.compute_image_id(repo.erofs_version());
-                println!("{}", id.to_hex());
+                writeln!(std::io::stdout(), "{}", id.to_hex())?;
 
                 if let Some(path) = write_dumpfile_to.as_deref() {
                     let mut w = File::create(path)
@@ -2893,7 +2913,7 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
                         std::fs::File::open(&path).with_context(|| format!("Reading {path}"))?;
                     let digest: fsverity::Sha256HashValue = fsverity::measure_verity(&fd)?;
                     let digest = digest.to_hex();
-                    println!("{digest}");
+                    writeln!(std::io::stdout(), "{digest}")?;
                     Ok(())
                 }
                 FsverityOpts::Enable { path } => {
@@ -2920,13 +2940,15 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
                 }
             }
             InternalsOpts::Cfs { args } => composefs_ctl::run_from_iter(args.iter()).await,
-            InternalsOpts::Reboot => crate::reboot::reboot(),
+            InternalsOpts::Reboot => crate::reboot::reboot().await,
             InternalsOpts::Fsck => {
                 let storage = &get_storage().await?;
                 crate::fsck::fsck(&storage, std::io::stdout().lock()).await?;
                 Ok(())
             }
-            InternalsOpts::FixupEtcFstab => crate::deploy::fixup_etc_fstab(&root),
+            InternalsOpts::FixupEtcFstab => {
+                crate::deploy::fixup_etc_fstab(&root, &ProgressWriter::default())
+            }
             InternalsOpts::SysusersSync => crate::sysusers_cleanup::run(&root),
             InternalsOpts::PrintJsonSchema { of } => {
                 let schema = match of {
@@ -2939,7 +2961,7 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
             }
             InternalsOpts::Cleanup => {
                 let storage = get_storage().await?;
-                crate::deploy::cleanup(&storage).await
+                crate::deploy::cleanup(&storage, &ProgressWriter::default()).await
             }
             InternalsOpts::Relabel { as_path, path } => {
                 let root = &Dir::open_ambient_dir("/", cap_std::ambient_authority())?;
@@ -2969,14 +2991,18 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
                 let loopback = crate::blockdev::LoopbackDevice::new(temp_path)
                     .context("Failed to create loopback device")?;
 
-                println!("Created loopback device: {}", loopback.path());
+                writeln!(
+                    std::io::stdout(),
+                    "Created loopback device: {}",
+                    loopback.path()
+                )?;
 
                 // Close the device to test cleanup
                 loopback
                     .close()
                     .context("Failed to close loopback device")?;
 
-                println!("Successfully closed loopback device");
+                writeln!(std::io::stdout(), "Successfully closed loopback device")?;
                 Ok(())
             }
             #[cfg(feature = "rhsm")]
@@ -2986,7 +3012,7 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
                 use clap::CommandFactory;
                 let cmd = Opt::command();
                 let json = crate::cli_json::dump_cli_json(&cmd)?;
-                println!("{}", json);
+                writeln!(std::io::stdout(), "{json}")?;
                 Ok(())
             }
             InternalsOpts::DirDiff {
@@ -3037,8 +3063,9 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
                     }
 
                     BootedStorageKind::Composefs(booted_cfs) => {
+                        let prog = &ProgressWriter::default();
                         if reset {
-                            return reset_soft_reboot().map(|()| CliExitStatus::Success);
+                            return reset_soft_reboot(prog).map(|()| CliExitStatus::Success);
                         }
 
                         prepare_soft_reboot_composefs(
@@ -3047,6 +3074,7 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
                             deployment.as_deref(),
                             SoftRebootMode::Required,
                             reboot,
+                            prog,
                         )
                         .await
                     }
@@ -3076,20 +3104,23 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
                         )
                         .await?;
 
+                        let mut stdout = std::io::stdout().lock();
                         if dry_run {
-                            println!("Dry run (no files deleted)");
+                            writeln!(stdout, "Dry run (no files deleted)")?;
                         }
 
-                        println!(
+                        writeln!(
+                            stdout,
                             "Objects: {} removed ({} bytes)",
                             gc_result.objects_removed, gc_result.objects_bytes
-                        );
+                        )?;
 
                         if gc_result.images_pruned > 0 || gc_result.streams_pruned > 0 {
-                            println!(
+                            writeln!(
+                                stdout,
                                 "Pruned symlinks: {} images, {} streams",
                                 gc_result.images_pruned, gc_result.streams_pruned
-                            );
+                            )?;
                         }
 
                         if assert_no_op {
@@ -3118,8 +3149,9 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
                         crate::blockdev::list_dev_by_dir(&dir)?
                     }
                 };
-                serde_json::to_writer_pretty(std::io::stdout().lock(), &dev)?;
-                println!();
+                let mut stdout = std::io::stdout().lock();
+                serde_json::to_writer_pretty(&mut stdout, &dev)?;
+                writeln!(stdout)?;
                 Ok(())
             }
             InternalsOpts::Uki(uki_opts) => match uki_opts {
@@ -3227,7 +3259,13 @@ async fn run_from_opt(opt: Opt) -> Result<CliExitStatus> {
                         );
                     }
 
-                    handle_addon_cli_cmd(storage, &booted_cfs, &status, &opts)
+                    handle_addon_cli_cmd(
+                        storage,
+                        &booted_cfs,
+                        &status,
+                        &opts,
+                        &ProgressWriter::default(),
+                    )
                 }
             }
         }
@@ -3253,20 +3291,24 @@ mod tests {
             host.status.staged = staged;
             let prepared = Cell::new(0);
             let rebooted = Cell::new(0);
+            use futures_util::FutureExt;
             let result = handle_unchanged_ostree_switch(
                 apply,
                 download_only,
                 soft_reboot_mode,
                 &host,
+                &ProgressWriter::default(),
                 || {
                     prepared.set(prepared.get() + 1);
                     Ok(())
                 },
-                || {
+                async || {
                     rebooted.set(rebooted.get() + 1);
                     Ok(())
                 },
-            );
+            )
+            .now_or_never()
+            .unwrap();
             (result, prepared.get(), rebooted.get())
         }
 

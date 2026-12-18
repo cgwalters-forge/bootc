@@ -15,6 +15,7 @@ use ostree_ext::containers_image_proxy;
 use ostree_ext::ostree::Deployment;
 
 use crate::podstorage::{CStorage, PullMode};
+use crate::progress_jsonl::ProgressWriter;
 use crate::store::{BootedComposefs, Storage};
 
 /// The path in a root for bound images; this directory should only contain
@@ -39,7 +40,11 @@ pub(crate) struct ResolvedBoundImage {
 }
 
 /// Given a deployment, pull all container images it references.
-pub(crate) async fn pull_bound_images(sysroot: &Storage, deployment: &Deployment) -> Result<()> {
+pub(crate) async fn pull_bound_images(
+    sysroot: &Storage,
+    deployment: &Deployment,
+    prog: &ProgressWriter,
+) -> Result<()> {
     // Log the bound images operation to systemd journal
     tracing::info!(
         message_id = BOUND_IMAGES_JOURNAL_ID,
@@ -56,7 +61,7 @@ pub(crate) async fn pull_bound_images(sysroot: &Storage, deployment: &Deployment
         "Found {} bound images to pull",
         bound_images.len()
     );
-    pull_images(sysroot, bound_images).await
+    pull_images(sysroot, bound_images, prog).await
 }
 
 /// Given a deployment, pull all container images it references.
@@ -64,6 +69,7 @@ pub(crate) async fn pull_bound_images(sysroot: &Storage, deployment: &Deployment
 pub(crate) async fn pull_bound_images_composefs(
     storage: &Storage,
     mounted_erofs: &Dir,
+    prog: &ProgressWriter,
 ) -> Result<()> {
     // Log the bound images operation to systemd journal
     tracing::info!(
@@ -80,7 +86,7 @@ pub(crate) async fn pull_bound_images_composefs(
         bound_images.len()
     );
 
-    pull_images(storage, bound_images).await
+    pull_images(storage, bound_images, prog).await
 }
 
 #[context("Querying bound images for composefs deployment")]
@@ -197,6 +203,7 @@ fn parse_container_file(file_contents: &tini::Ini) -> Result<BoundImage> {
 pub(crate) async fn pull_images(
     sysroot: &Storage,
     bound_images: Vec<crate::boundimage::BoundImage>,
+    prog: &ProgressWriter,
 ) -> Result<()> {
     if bound_images.is_empty() {
         // Open an existing image storage to ensure labels are set when
@@ -206,13 +213,14 @@ pub(crate) async fn pull_images(
         return Ok(());
     }
     let imgstore = sysroot.get_ensure_imgstore()?;
-    pull_images_impl(imgstore, bound_images).await
+    pull_images_impl(imgstore, bound_images, prog).await
 }
 
 #[context("Pulling bound images")]
 pub(crate) async fn pull_images_impl(
     imgstore: &CStorage,
     bound_images: Vec<crate::boundimage::BoundImage>,
+    prog: &ProgressWriter,
 ) -> Result<()> {
     let n = bound_images.len();
     tracing::debug!("Pulling bound images: {n}");
@@ -232,7 +240,7 @@ pub(crate) async fn pull_images_impl(
         .await?;
     }
 
-    println!("Bound images stored: {n}");
+    prog.info(format!("Bound images stored: {n}"));
 
     Ok(())
 }
