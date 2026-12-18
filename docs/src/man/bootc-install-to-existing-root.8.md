@@ -48,6 +48,12 @@ before separately cleaning the old system.
 See the [experimental preserve-var guide](../bootc-experimental-preserve-var.7.md)
 for usage details and limitations.
 
+Moving an existing ostree system to the composefs backend (`--composefs-backend`
+or selected by the image) is not supported yet. Do not run it on an ostree
+system: the `/boot` cleanup removes the ostree kernels first, so the ostree
+system no longer boots even if the install then fails. See the
+[composefs backend limitations](../bootc-composefs.7.md#limitations).
+
 ## Managing configuration: before and after reboot
 
 When using `to-existing-root`, there are two distinct scenarios for managing

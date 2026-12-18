@@ -226,7 +226,21 @@ and may change or be removed:
 - There is no in-place transition from an ostree system to the composefs
   backend yet, so for now a system has to be reinstalled. We fully intend to
   support moving to composefs without a reinstall; see
-  [Future work](#future-work).
+  [Future work](#future-work) and
+  [bootc-dev/bootc#2079](https://github.com/bootc-dev/bootc/issues/2079).
+  The interface for it is `bootc install to-existing-root --composefs-backend`,
+  not `bootc switch`.
+
+  Today that command does not refuse an ostree root. It resolves the backend
+  (`--composefs-backend`, or the image selecting composefs); the only
+  migration check is that composefs is rejected together with
+  `--preserve-var`, which requires the ostree backend. Then the default
+  `--replace=alongside` removes everything in `/boot` except the `loader*`
+  entries, so also the ostree kernels and initramfs, and on EFI systems the
+  `EFI` and `loader` directories in the ESP. From then on the ostree system
+  no longer boots, even if the install fails later. The rule for the
+  transition is that it must never break a working ostree system, so the first
+  step is to refuse this case; see [Future work](#future-work).
 - `--bootloader=none` is only supported for Android A/B boot images; see
   [aboot support](bootc-experimental-composefs-aboot.7.md).
 - `--soft-reboot=auto` doesn't fall back to a regular reboot when the new
@@ -257,9 +271,58 @@ are some of the more prominent known issues.
 
 - [Unified storage](https://github.com/bootc-dev/bootc/issues/20)
 - [Sealed image build UX](https://github.com/bootc-dev/bootc/issues/1498): Streamlined tooling for building sealed images
-- In place transitions:
-  - First: support [factory reset](https://github.com/bootc-dev/bootc/issues/404) from ostree to composefs
-  - Next: Support copying /etc and /var
+- In place transitions from ostree to composefs, through
+  `bootc install to-existing-root --composefs-backend`
+  ([bootc-dev/bootc#2079](https://github.com/bootc-dev/bootc/issues/2079)),
+  in stages. Each stage starts only when the previous one's exit criteria are
+  met:
+  1. Refuse: with the composefs backend, whether passed or selected by the
+     image, `to-existing-root` refuses a booted ostree root with a clear error
+     before touching `/boot` or the ESP
+     ([cgwalters-forge/bootc#26](https://github.com/cgwalters-forge/bootc/pull/26),
+     not yet merged).
+     `--replace=alongside` and `--replace=wipe` are refused alike: wipe would
+     also erase the ostree deployments and `/var`, so neither mode is a way
+     around the refusal. Exit criteria: the error is on main, and a tmt test
+     shows the ostree deployment unchanged and still booting.
+  2. Opt-in one-way switch: the switch developed in
+     [cgwalters-forge/bootc#137](https://github.com/cgwalters-forge/bootc/pull/137),
+     [#140](https://github.com/cgwalters-forge/bootc/pull/140) and
+     [#144](https://github.com/cgwalters-forge/bootc/pull/144)
+     (part of it carried toward main in
+     [#143](https://github.com/cgwalters-forge/bootc/pull/143)) lands only
+     behind an explicit opt-in, documented as experimental and one-way: it
+     drops the ostree boot entries, does not migrate `/etc` or `/var`, and has
+     no rollback. Following the existing pattern for `--preserve-var`, the
+     proposed (not final) name is `--from-ostree`, which requires
+     `--experimental`. Like the `--preserve-var` check, it is checked against
+     the resolved backend, so it only lifts the refusal when composefs is
+     used, and `--replace=alongside` is the only mode it accepts. Exit
+     criteria: a tmt test switches an ostree system and boots into composefs.
+  3. Default switch: the opt-in becomes the default and the stage 1 tmt test
+     is turned into a positive one. This starts only once `/etc` and `/var`
+     migration and rollback are designed and implemented, and the
+     `bootloader-update.service` failure reported in
+     [cgwalters-forge/bootc#137](https://github.com/cgwalters-forge/bootc/pull/137)
+     is fixed.
+
+  `--preserve-var` is separate: it copies `/var` for an install that stays on
+  the ostree backend and is rejected with composefs. Stage 3 may reuse its
+  copy code, but until then combining the two stays an error.
+
+  Open questions:
+  - Which `/var` state to carry over: a filtered copy of the stateroot's
+    `/var` like `--preserve-var`, or reusing it in place once no ostree
+    deployments remain.
+  - The source of the `/etc` three-way merge: the booted deployment's `/etc`
+    against its image's `/usr/etc`, or a fresh `/etc` from the new image.
+  - How long the old ostree deployment stays on disk, and what
+    garbage-collects it and when (for example `--cleanup` on first boot, or
+    only once the composefs deployment has booted successfully).
+  - Rollback: whether to keep an ostree boot entry until the composefs
+    deployment has booted, and how to undo the switch afterwards.
+  - Related: [factory reset](https://github.com/bootc-dev/bootc/issues/404)
+    from ostree to composefs.
 
 ## Additional Resources
 
