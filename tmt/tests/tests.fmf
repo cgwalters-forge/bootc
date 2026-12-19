@@ -334,3 +334,8 @@ check:
   summary: Verify upgrade and switch on an image without podman or bound images
   duration: 30m
   test: nu booted/test-upgrade-without-podman.nu
+
+/test-74-composefs-fips-hmac:
+  summary: Boot a composefs Type1 deployment with fips=1, checking the installed kernel HMAC
+  duration: 45m
+  test: nu booted/test-composefs-fips-hmac.nu
