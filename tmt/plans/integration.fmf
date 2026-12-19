@@ -493,6 +493,21 @@ execute:
     test:
       - /tmt/tests/tests/test-64-switch-target-imgref
 
+/plan-65-composefs-finalize-failure:
+  summary: Report a failed shutdown finalization once on the following composefs boot
+  discover:
+    how: fmf
+    test:
+      - /tmt/tests/tests/test-65-composefs-finalize-failure
+  adjust:
+  - when: boot_type == aboot
+    enabled: false
+    because: Exercises systemd-boot or GRUB finalization
+  - when: running_env == packit
+    enabled: false
+    because: This test requires composefs, which is unavailable in Packit's OSTree environment
+  extra-skip_if_ostree: true
+
 /plan-66-encrypted-swap-ordering:
   summary: Verify a random-key encrypted swap boots without an ordering cycle
   discover:
